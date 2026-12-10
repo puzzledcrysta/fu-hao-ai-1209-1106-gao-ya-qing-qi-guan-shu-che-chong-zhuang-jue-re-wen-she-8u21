@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "h2-tube-thermal"
+version = "1.0.0"
+description = "High-pressure hydrogen tube trailer adiabatic temperature rise micro-batch gradient accumulation engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+h2-tube-thermal = "h2_tube_thermal.cli:main"

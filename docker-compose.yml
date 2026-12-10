@@ -1,0 +1,11 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18485:18485"
+    environment:
+      PYTHONPATH: /app/src
+      H2_TUBE_DB_PATH: /tmp/h2_tube_thermal.sqlite3
+    restart: unless-stopped
