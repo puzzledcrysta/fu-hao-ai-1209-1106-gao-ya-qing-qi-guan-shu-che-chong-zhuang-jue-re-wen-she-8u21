@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser(
         "fault-replay",
-        help="Replay optimistic-lock, idempotency, late-bank retraction, and curve rollback",
+        help="Replay optimistic-lock, fencing-epoch, idempotency, rollback resubmission, and retraction tombstones",
     )
 
     serve_cmd = subparsers.add_parser("serve", help="Start standard-library HTTP API server")

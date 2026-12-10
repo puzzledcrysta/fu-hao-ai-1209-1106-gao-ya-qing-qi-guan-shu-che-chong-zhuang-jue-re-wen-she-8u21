@@ -38,7 +38,11 @@ from h2_tube_thermal.ramp_accum.service import (
     run_micro_batch_accumulation,
 )
 from h2_tube_thermal.thermal_veto.service import arbitrate_thermal_safety, build_veto_multiplier_map
-from h2_tube_thermal.trailer_db.contracts import IdempotencyConflictError, OptimisticLockError
+from h2_tube_thermal.trailer_db.contracts import (
+    IdempotencyConflictError,
+    OptimisticLockError,
+    StaleFencingRequestError,
+)
 from h2_tube_thermal.trailer_db.service import TrailerDbStore
 
 
@@ -145,6 +149,12 @@ def run_fault_and_rollback_replay() -> FaultReplaySummary:
         batch_1 = generate_synthetic_trailer_samples(count=24, seed=201)
         out_1 = commit_filling_batch(store, "replay-batch-001", batch_1, expected_version=1)
 
+        # A second curve-1 batch landing after the rollback anchor; it gets invalidated later.
+        resub_payload = generate_synthetic_trailer_samples(count=20, seed=205)
+        commit_filling_batch(
+            store, "replay-batch-resub", resub_payload, expected_version=out_1.state_version
+        )
+
         lock_rejected = False
         try:
             commit_filling_batch(store, "replay-batch-stale", generate_synthetic_trailer_samples(16, 202), expected_version=1)
@@ -167,22 +177,95 @@ def run_fault_and_rollback_replay() -> FaultReplaySummary:
         vetoes_before = store.list_active_vetoed_banks()
 
         retract_res = retract_late_bank(
-            store, "replay-batch-v2-hot", "bank_c",
+            store, "replay-batch-v2-hot", "bank_d",
             RampModelState(ckpt_v2_base.weights, ckpt_v2_base.bias, ckpt_v2_base.step), hot_batch,
         )
-        retracted_ok = retract_res.new_state_version > out_2.state_version and retract_res.retracted_bank == "bank_c"
+        retracted_ok = retract_res.new_state_version > out_2.state_version and retract_res.retracted_bank == "bank_d"
 
-        rb = rollback_filling_curve(store, target_curve_version=1)
+        rb = rollback_filling_curve(store, target_state_version=out_1.state_version)
         restored = store.get_active_checkpoint()
         clean_weights_ok = (
             max_state_delta(RampModelState(restored.weights, restored.bias, restored.step), RampModelState(out_1.weights, out_1.bias, out_1.step)) == 0.0
             and store.get_active_curve().curve_version == 1
         )
         cleared_vetoes_ok = len(vetoes_before) > 0 and len(store.list_active_vetoed_banks()) == 0
-        all_ok = all((lock_rejected, idempotent_ok, conflict_rejected, retracted_ok, clean_weights_ok, cleared_vetoes_ok))
+
+        # --- Rollback adjudication: old batch ids are open, but stale/divergent requests lose ---
+        epoch_after_rb = store.get_commit_epoch()
+        stale_epoch_rejected = False
+        try:
+            commit_filling_batch(
+                store, "replay-batch-resub", resub_payload,
+                expected_version=restored.state_version, expected_commit_epoch=epoch_after_rb - 1,
+            )
+        except StaleFencingRequestError:
+            stale_epoch_rejected = True
+
+        # The obsolete pre-rollback receipt must no longer be handed back for a rolled-back id.
+        re_out = commit_filling_batch(
+            store, "replay-batch-resub", resub_payload,
+            expected_version=restored.state_version, expected_commit_epoch=epoch_after_rb,
+        )
+        re_adjudicated_ok = (
+            not re_out.was_idempotent_replay
+            and re_out.state_version == restored.state_version + 1
+            and store.get_commit_log("replay-batch-resub").status == "committed"
+        )
+
+        # Same id + mutated payload remains an idempotency conflict even after rollback.
+        digest_conflict_rejected = False
+        try:
+            commit_filling_batch(
+                store, "replay-batch-resub",
+                generate_synthetic_trailer_samples(20, 203),
+                expected_version=re_out.state_version, expected_commit_epoch=epoch_after_rb,
+            )
+        except IdempotencyConflictError:
+            digest_conflict_rejected = True
+
+        # Re-adjudicated outcome must equal a clean rerun from the same rolled-back anchor.
+        clean_store = TrailerDbStore(":memory:")
+        try:
+            clean_anchor = commit_filling_batch(clean_store, "clean-anchor", batch_1, expected_version=1)
+            clean_rerun = commit_filling_batch(
+                clean_store, "clean-rerun", resub_payload, expected_version=clean_anchor.state_version
+            )
+            clean_rerun_ok = (
+                clean_rerun.weights == re_out.weights
+                and clean_rerun.bias == re_out.bias
+                and clean_rerun.step == re_out.step
+                and max_state_delta(
+                    RampModelState(re_out.weights, re_out.bias, re_out.step),
+                    RampModelState(clean_rerun.weights, clean_rerun.bias, clean_rerun.step),
+                )
+                == 0.0
+            )
+        finally:
+            clean_store.close()
+
+        # A retracted bank quarantine must never be resurrected by further rollbacks.
+        rollback_filling_curve(store, target_state_version=1)
+        rollback_filling_curve(store, target_curve_version=1)
+        all_veto_rows = store.list_vetoed_banks_for_batch("replay-batch-v2-hot", "bank_d")
+        retract_tombstone_ok = (
+            bool(all_veto_rows)
+            and all((row.is_retracted and not row.is_active) for row in all_veto_rows)
+        )
+        # The retracted bank_d stays dead even though later rollbacks restore other timelines.
+        retract_survives_rollback_ok = retract_tombstone_ok and not any(
+            veto.bottle_bank == "bank_d" and veto.is_active for veto in store.list_active_vetoed_banks()
+        )
+
+        all_ok = all((
+            lock_rejected, idempotent_ok, conflict_rejected, retracted_ok, clean_weights_ok,
+            cleared_vetoes_ok, stale_epoch_rejected, digest_conflict_rejected, re_adjudicated_ok,
+            clean_rerun_ok, retract_survives_rollback_ok,
+        ))
         return FaultReplaySummary(
             lock_rejected, idempotent_ok, conflict_rejected, retracted_ok,
-            clean_weights_ok, cleared_vetoes_ok, rb.deactivated_checkpoints, all_ok,
+            clean_weights_ok, cleared_vetoes_ok, rb.deactivated_checkpoints,
+            stale_epoch_rejected, digest_conflict_rejected, re_adjudicated_ok,
+            clean_rerun_ok, retract_survives_rollback_ok, all_ok,
         )
     finally:
         store.close()

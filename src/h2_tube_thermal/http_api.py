@@ -16,7 +16,12 @@ from h2_tube_thermal.fill_reconcile.service import (
     rollback_filling_curve,
     summarize_reconcile_history,
 )
-from h2_tube_thermal.trailer_db.contracts import IdempotencyConflictError, OptimisticLockError
+from h2_tube_thermal.trailer_db.contracts import (
+    IdempotencyConflictError,
+    OptimisticLockError,
+    RollbackAdjudicationError,
+    StaleFencingRequestError,
+)
 from h2_tube_thermal.trailer_db.service import TrailerDbStore
 
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
@@ -63,6 +68,15 @@ class H2ThermalApiApp:
             if verb == "POST" and path == "/api/h2/rollback":
                 return self._handle_post_rollback(body or {})
             return HTTPStatus.NOT_FOUND.value, {"error": "route_not_found", "method": verb, "path": path}
+        except StaleFencingRequestError as exc:
+            return HTTPStatus.CONFLICT.value, {
+                "error": "StaleFencingRequestError",
+                "detail": str(exc),
+                "observed_commit_epoch": exc.observed_epoch,
+                "current_commit_epoch": exc.current_epoch,
+            }
+        except RollbackAdjudicationError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "RollbackAdjudicationError", "detail": str(exc)}
         except (OptimisticLockError, IdempotencyConflictError) as exc:
             return HTTPStatus.CONFLICT.value, {"error": type(exc).__name__, "detail": str(exc)}
         except LookupError as exc:
@@ -76,7 +90,7 @@ class H2ThermalApiApp:
         return HTTPStatus.OK.value, {
             "status": "ok", "service": "h2_tube_thermal",
             "active_curve_version": curve.curve_version, "active_curve_name": curve.curve_name,
-            "state_version": ckpt.state_version, "step": ckpt.step,
+            "state_version": ckpt.state_version, "commit_epoch": self.store.get_commit_epoch(), "step": ckpt.step,
         }
 
     def _handle_get_curves(self) -> tuple[int, dict[str, Any]]:
@@ -132,6 +146,10 @@ class H2ThermalApiApp:
             micro_batch_size=int(body.get("micro_batch_size", 8)),
             curve_version=int(body["curve_version"]) if body.get("curve_version") is not None else None,
             reconcile_policy=rec_policy,
+            expected_commit_epoch=(
+                int(body["expected_commit_epoch"])
+                if body.get("expected_commit_epoch") is not None else None
+            ),
         )
         return (HTTPStatus.OK.value if outcome.was_idempotent_replay else HTTPStatus.CREATED.value), outcome.to_dict()
 
@@ -148,6 +166,7 @@ class H2ThermalApiApp:
             "deactivated_checkpoints": result.deactivated_checkpoints,
             "deactivated_commits": result.deactivated_commits,
             "cleared_vetoed_banks": result.cleared_vetoed_banks,
+            "commit_epoch": result.commit_epoch,
         }
 
 

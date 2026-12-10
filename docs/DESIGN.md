@@ -44,9 +44,12 @@ Layer 5 (等价与故障回放):            gas_bench
 - `ramp_accum` 将多微批精确梯度累积至同一更新步后再施加 L2 岭正则、全局梯度 L2 范数裁剪与逆时间学习率衰减 $\eta_t = \eta_0 / (1 + \gamma t)$，抑制突发残差造成的步长发散。
 
 ### 3.4 SQLite WAL 版本锁定、幂等提交与回滚隔离
-- `trailer_db` 启用 `PRAGMA journal_mode=WAL` 与外键约束，维护四张核心表：`fill_curve_versions`、`thermal_checkpoints`、`trailer_commit_log` 与 `vetoed_banks`。
+- `trailer_db` 启用 `PRAGMA journal_mode=WAL` 与外键约束，维护五张核心表：`fill_curve_versions`、`thermal_checkpoints`、`trailer_commit_log`、`vetoed_banks` 与存放单调 fencing 令牌的 `store_meta`。所有写操作在进程内 `RLock` 与 `BEGIN IMMEDIATE` 单事务内串行化，回滚与提交并发时由 SQLite 写锁与应用层双重保证只有一方生效，状态始终自洽。
 - 每次提交校验 `expected_version`（乐观锁防写竞争）并按 `(batch_id, payload_digest)` 去重（相同摘要幂等返回历史结果，不同摘要同 ID 拒绝冲突）。
-- 晚到气瓶组撤回（`retract_bank_batch`）通过事务标记撤销并重算当前版本状态；曲线版本回滚（`rollback_curve_version`）在单一事务内停用目标版本之后的所有检查点、提交记录与隔离气瓶组，防止回滚后残留脏权重或失效隔离态。
+- **fencing epoch 防晚到旧请求**：`store_meta.commit_epoch` 初始为 1，仅在回滚事务内 +1。请求若携带 `expected_commit_epoch`，编排层在任何幂等短路之前先比对令牌；令牌过期即抛 `StaleFencingRequestError`（`OptimisticLockError` 子类）。这样即使回滚复用了旧的 `state_version` 数字，回滚前产生的晚到请求也无法把旧时间线的温升预测写回当前状态。
+- **回滚重提裁决**：回滚把目标时间线之外的提交标记为 `rolled_back`（同时按 `curve_version` 与 `state_version` 判定，覆盖版本号与锚点相同但属于更新曲线的提交）。`rolled_back` 批次号不封死，允许现场以**相同 payload 摘要**补传：旧回执不再回放，而是针对当前检查点完整重算并在原审计行上更新（记录 `resubmitted_at`）；不同摘要仍按幂等冲突拒绝。重算结果与从同一锚点出发的干净重跑比特级一致，对账与活跃隔离清单随新预测联动。
+- 晚到气瓶组撤回（`retract_bank_batch`）通过事务标记撤销、写入 `is_retracted=1` 永久墓碑并重算当前版本状态；曲线版本回滚（`rollback_curve_version`）在单一事务内停用目标版本之后的所有检查点、提交记录与失效隔离气瓶组，恢复目标时间线隔离时显式 `WHERE is_retracted = 0`，因此连续回滚或再次回滚都不会复活已撤销的隔离，防止回滚后残留脏权重或失效隔离态。
+- 旧版数据库（缺少 `is_retracted`、`resubmitted_at` 列或 `store_meta` 表）在打开时通过 `PRAGMA table_info` 幂等迁移：`ALTER TABLE ... ADD COLUMN` 补列并播种 `commit_epoch=1`，历史数据平滑升级。
 
 ## 4. 后续演进边界（Phase-2 Seams）
 

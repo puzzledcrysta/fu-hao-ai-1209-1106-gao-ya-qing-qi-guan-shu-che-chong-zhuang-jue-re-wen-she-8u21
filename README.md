@@ -38,9 +38,9 @@ PYTHONPATH=src python3 -m h2_tube_thermal.cli serve --host 127.0.0.1 --port 1848
 | `manifold_agg` | 基于规范气瓶键排序与精确有理数累加的多气瓶组归约器，保证单瓶/微批/整车/乱序/按组分片五路比特级数值等价 |
 | `thermal_veto` | 跨气瓶组稳健残差偏离检测、过温安全上限（如 358.15 K 复合内胆限值）仲裁降权与超限气瓶组隔离判定 |
 | `ramp_accum` | 绝热温升岭回归微批梯度累积调度、全局 L2 范数裁剪与逆时间步长衰减更新 |
-| `trailer_db` | SQLite WAL 持久化（`fill_curve_versions` / `thermal_checkpoints` / `trailer_commit_log` / `vetoed_banks`）、乐观锁、幂等提交、晚到气瓶组撤回与回滚隔离 |
+| `trailer_db` | SQLite WAL 持久化（`fill_curve_versions` / `thermal_checkpoints` / `trailer_commit_log` / `vetoed_banks` / `store_meta`）、乐观锁、`commit_epoch` fencing 令牌、幂等提交、回滚重提裁决、晚到气瓶组撤回墓碑与回滚隔离 |
 | `fill_reconcile` | 充装前后温升对齐核对、参数偏移监控与异常充装批次阻断（Hold） |
-| `gas_bench` | 五路重排等价性回放校验、并发版本冲突与曲线回滚脏态隔离回放、`tracemalloc` 有界内存流式压测 |
+| `gas_bench` | 五路重排等价性回放校验、fencing 晚到请求拦截、回滚重提裁决、撤回墓碑与曲线回滚脏态隔离回放、`tracemalloc` 有界内存流式压测 |
 
 完整契约与数值规范参见 [SPEC.md](docs/SPEC.md) 与 [DESIGN.md](docs/DESIGN.md)。
 

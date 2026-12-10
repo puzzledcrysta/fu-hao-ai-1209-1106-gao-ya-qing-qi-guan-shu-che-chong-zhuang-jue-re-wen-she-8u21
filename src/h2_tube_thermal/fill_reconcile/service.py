@@ -38,7 +38,11 @@ from h2_tube_thermal.thermal_veto.service import (
     build_veto_multiplier_map,
     extract_quarantine_payloads,
 )
-from h2_tube_thermal.trailer_db.contracts import IdempotencyConflictError, RollbackResult
+from h2_tube_thermal.trailer_db.contracts import (
+    IdempotencyConflictError,
+    RollbackResult,
+    StaleFencingRequestError,
+)
 from h2_tube_thermal.trailer_db.service import TrailerDbStore
 
 
@@ -88,16 +92,36 @@ def commit_filling_batch(
     update_config: RampUpdateConfig | None = None,
     reconcile_policy: ReconcilePolicy | None = None,
     veto_policy: ThermalVetoPolicy | None = None,
+    expected_commit_epoch: int | None = None,
 ) -> FillCommitOutcome:
-    """Run full ingestion, scaling, veto, gradient accumulation, reconciliation, and commit."""
+    """Run full ingestion, scaling, veto, gradient accumulation, reconciliation, and commit.
+
+    Resubmission rule: an id whose prior commit was invalidated by a rollback is *not* served
+    from the stale receipt. With an identical payload digest it is fully re-adjudicated against
+    the current checkpoint; a different digest is rejected as an idempotency conflict. Active or
+    held ids keep strict replay/conflict semantics. ``expected_commit_epoch`` fences off late
+    requests produced before a rollback even when the state version number was reused.
+    """
     profile = load_curve_scale_profile(store, curve_version=curve_version)
     digest = compute_payload_digest(samples, cutoff_epoch=cutoff_epoch, curve_version=profile.curve_version)
+
+    # Fence late requests before any idempotency short-circuit: even a replay must not
+    # resurrect a request whose epoch was invalidated by an intervening rollback.
+    if expected_commit_epoch is not None:
+        current_epoch = store.get_commit_epoch()
+        if int(expected_commit_epoch) != current_epoch:
+            raise StaleFencingRequestError(
+                f"Stale request epoch {expected_commit_epoch} rejected; current commit_epoch is {current_epoch}",
+                observed_epoch=int(expected_commit_epoch), current_epoch=current_epoch,
+            )
 
     existing_log = store.get_commit_log(batch_id)
     if existing_log is not None:
         if existing_log.payload_digest != digest:
             raise IdempotencyConflictError(f"Batch '{batch_id}' already exists with a different payload digest")
-        return _rehydrate_cached_outcome(batch_id, existing_log.response_json)
+        if existing_log.status != "rolled_back":
+            # Only live receipts are replayed; rolled-back receipts are obsolete and re-adjudicated.
+            return _rehydrate_cached_outcome(batch_id, existing_log.response_json)
 
     ckpt = store.get_active_checkpoint()
     target_expected = ckpt.state_version if expected_version is None else int(expected_version)
@@ -147,6 +171,7 @@ def commit_filling_batch(
         hold_reasons=tuple(hold_reasons),
     )
 
+    current_epoch = store.get_commit_epoch()
     provisional = FillCommitOutcome(
         batch_id=batch_id, status=status, was_idempotent_replay=False, curve_version=profile.curve_version,
         state_version=ckpt.state_version,
@@ -155,13 +180,16 @@ def commit_filling_batch(
         bias=ckpt.bias if status == "held" else micro_step.new_state.bias,
         reconcile=report,
     )
+    provisional_payload = provisional.to_dict()
+    provisional_payload["commit_epoch"] = current_epoch
     committed_ckpt, was_replay = store.commit_thermal_update(
         batch_id=batch_id, payload_digest=digest, expected_version=target_expected,
         curve_version=profile.curve_version, new_weights=micro_step.new_state.weights,
         new_bias=micro_step.new_state.bias, new_step=micro_step.new_state.step, loss=post_eval.mse_loss,
         active_cylinders=micro_step.reduced_batch.active_count, blank_cylinders=scale_rep.blank_count,
         reconcile_diff=parity_diff, vetoed_banks=extract_quarantine_payloads(veto_audit),
-        response_payload=provisional.to_dict(), commit_status=status,
+        response_payload=provisional_payload, commit_status=status,
+        expected_commit_epoch=expected_commit_epoch,
     )
     return FillCommitOutcome(
         batch_id=batch_id, status=status, was_idempotent_replay=was_replay,
@@ -214,6 +242,7 @@ def summarize_reconcile_history(store: TrailerDbStore, limit: int = 20) -> dict[
         "active_curve_version": curve.curve_version,
         "active_curve_name": curve.curve_name,
         "state_version": ckpt.state_version,
+        "commit_epoch": store.get_commit_epoch(),
         "step": ckpt.step,
         "committed_count": sum(1 for item in commits if item.status == "committed"),
         "held_count": sum(1 for item in commits if item.status == "held"),
@@ -226,6 +255,7 @@ def summarize_reconcile_history(store: TrailerDbStore, limit: int = 20) -> dict[
                 "status": c.status, "active_cylinders": c.active_cylinders, "blank_cylinders": c.blank_cylinders,
                 "vetoed_count": c.vetoed_count, "reconcile_diff": c.reconcile_diff,
                 "retracted_bank": c.retracted_bank, "created_at": c.created_at,
+                "resubmitted_at": c.resubmitted_at,
             }
             for c in commits
         ],

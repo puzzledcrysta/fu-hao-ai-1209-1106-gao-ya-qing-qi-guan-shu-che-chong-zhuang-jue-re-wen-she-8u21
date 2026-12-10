@@ -13,6 +13,19 @@ class IdempotencyConflictError(RuntimeError):
     """Raised when a batch_id is reused with a different payload digest."""
 
 
+class StaleFencingRequestError(OptimisticLockError):
+    """Raised when a late request carries a commit_epoch superseded by a rollback."""
+
+    def __init__(self, message: str, *, observed_epoch: int, current_epoch: int) -> None:
+        super().__init__(message)
+        self.observed_epoch = int(observed_epoch)
+        self.current_epoch = int(current_epoch)
+
+
+class RollbackAdjudicationError(RuntimeError):
+    """Raised when a resubmission attempts to resurrect an id that has not been rolled back."""
+
+
 @dataclass(frozen=True)
 class FillCurveVersion:
     """Versioned hydrogen filling curve and feature normalization baseline."""
@@ -59,6 +72,7 @@ class CommitLogEntry:
     retracted_bank: str
     response_json: str
     created_at: str
+    resubmitted_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -76,6 +90,7 @@ class VetoedBankRecord:
     residual_z: float
     is_active: bool
     created_at: str
+    is_retracted: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,3 +105,4 @@ class RollbackResult:
     deactivated_checkpoints: int
     deactivated_commits: int
     cleared_vetoed_banks: int
+    commit_epoch: int = 1

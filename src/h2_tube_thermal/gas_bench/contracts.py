@@ -51,7 +51,12 @@ class FaultReplaySummary:
     rollback_restored_clean_weights: bool
     rollback_cleared_dirty_vetoes: bool
     rollback_cleared_checkpoints: int
-    all_checks_passed: bool
+    stale_epoch_request_rejected: bool = True
+    rolled_back_digest_conflict_rejected: bool = True
+    resubmission_re_adjudicated: bool = True
+    resubmission_matches_clean_rerun: bool = True
+    retraction_survives_repeated_rollback: bool = True
+    all_checks_passed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

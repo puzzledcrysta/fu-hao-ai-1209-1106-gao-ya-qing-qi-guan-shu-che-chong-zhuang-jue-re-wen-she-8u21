@@ -15,6 +15,7 @@ from h2_tube_thermal.trailer_db.contracts import (
     IdempotencyConflictError,
     OptimisticLockError,
     RollbackResult,
+    StaleFencingRequestError,
     ThermalCheckpoint,
     VetoedBankRecord,
 )
@@ -48,8 +49,20 @@ _SCHEMA_SQL = (
     "state_version INTEGER NOT NULL, batch_id TEXT NOT NULL, trailer_id TEXT NOT NULL, "
     "bottle_bank TEXT NOT NULL, reason TEXT NOT NULL, peak_temp_k REAL NOT NULL, "
     "residual_z REAL NOT NULL, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, "
+    "is_retracted INTEGER NOT NULL DEFAULT 0, "
     "FOREIGN KEY (curve_version) REFERENCES fill_curve_versions(curve_version));"
+    "CREATE TABLE IF NOT EXISTS store_meta ("
+    "meta_key TEXT PRIMARY KEY, meta_value INTEGER NOT NULL);"
 )
+
+# Monotonic fencing token: bumped inside the rollback transaction so every late
+# request produced before a rollback can be rejected even when state_version
+# numbers are reused by the restored timeline.
+_COMMIT_EPOCH_KEY = "commit_epoch"
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
 def _utc_now() -> str:
@@ -72,7 +85,32 @@ class TrailerDbStore:
             self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.execute("PRAGMA busy_timeout = 3000")
         self._conn.executescript(_SCHEMA_SQL)
+        self._migrate_legacy_schema()
         self._seed_default_curve()
+
+    def _migrate_legacy_schema(self) -> None:
+        """Add post-1.0 columns and seed the monotonic commit_epoch fencing token."""
+        with self._lock:
+            veto_cols = _table_columns(self._conn, "vetoed_banks")
+            if "is_retracted" not in veto_cols:
+                self._conn.execute("ALTER TABLE vetoed_banks ADD COLUMN is_retracted INTEGER NOT NULL DEFAULT 0")
+            commit_cols = _table_columns(self._conn, "trailer_commit_log")
+            if "resubmitted_at" not in commit_cols:
+                self._conn.execute("ALTER TABLE trailer_commit_log ADD COLUMN resubmitted_at TEXT NOT NULL DEFAULT ''")
+            if self._conn.execute(
+                "SELECT 1 FROM store_meta WHERE meta_key = ?", (_COMMIT_EPOCH_KEY,)
+            ).fetchone() is None:
+                self._conn.execute(
+                    "INSERT INTO store_meta (meta_key, meta_value) VALUES (?, 1)", (_COMMIT_EPOCH_KEY,)
+                )
+
+    def get_commit_epoch(self) -> int:
+        """Return the current monotonic fencing epoch (bumped on every rollback)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_value FROM store_meta WHERE meta_key = ?", (_COMMIT_EPOCH_KEY,)
+            ).fetchone()
+            return int(row["meta_value"]) if row is not None else 1
 
     def _seed_default_curve(self) -> None:
         with self._lock:
@@ -180,57 +218,132 @@ class TrailerDbStore:
             rows = self._conn.execute("SELECT * FROM vetoed_banks WHERE is_active = 1 ORDER BY veto_id ASC").fetchall()
             return tuple(self._row_to_veto(row) for row in rows)
 
+    def list_vetoed_banks_for_batch(self, batch_id: str, bottle_bank: str) -> tuple[VetoedBankRecord, ...]:
+        """Return every quarantine record (including inactive tombstones) for a batch/bank."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM vetoed_banks WHERE batch_id = ? AND bottle_bank = ? ORDER BY veto_id ASC",
+                (batch_id, bottle_bank),
+            ).fetchall()
+            return tuple(self._row_to_veto(row) for row in rows)
+
     def commit_thermal_update(
         self, batch_id: str, payload_digest: str, expected_version: int, curve_version: int,
         new_weights: tuple[float, ...], new_bias: float, new_step: int, loss: float,
         active_cylinders: int, blank_cylinders: int, reconcile_diff: float,
         vetoed_banks: tuple[dict[str, Any], ...], response_payload: dict[str, Any],
-        commit_status: str = "committed",
+        commit_status: str = "committed", expected_commit_epoch: int | None = None,
     ) -> tuple[ThermalCheckpoint, bool]:
-        """Atomically commit a batch update with optimistic locking and idempotency."""
+        """Atomically commit a batch update with optimistic locking, fencing, and idempotency.
+
+        Resubmission adjudication: a ``batch_id`` whose prior commit was invalidated by a
+        rollback (``status='rolled_back'``) may be resubmitted with the *same* payload digest.
+        It is fully re-adjudicated against the current state instead of returning the obsolete
+        pre-rollback receipt. Any other ``batch_id`` reuse keeps strict idempotency semantics.
+        """
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                existing = self._conn.execute("SELECT * FROM trailer_commit_log WHERE batch_id = ?", (batch_id,)).fetchone()
+                current_epoch = self.get_commit_epoch()
+                if expected_commit_epoch is not None and int(expected_commit_epoch) != current_epoch:
+                    raise StaleFencingRequestError(
+                        f"Stale request epoch {expected_commit_epoch} rejected; current commit_epoch is {current_epoch}",
+                        observed_epoch=int(expected_commit_epoch), current_epoch=current_epoch,
+                    )
+
+                existing = self._conn.execute(
+                    "SELECT * FROM trailer_commit_log WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
                 if existing is not None:
                     if existing["payload_digest"] != payload_digest:
-                        raise IdempotencyConflictError(f"Batch '{batch_id}' already committed with different digest")
-                    ckpt = self._get_active_checkpoint_unlocked()
-                    self._conn.execute("COMMIT")
-                    assert ckpt is not None
-                    return ckpt, True
+                        raise IdempotencyConflictError(
+                            f"Batch '{batch_id}' already committed with different digest"
+                        )
+                    if existing["status"] != "rolled_back":
+                        ckpt = self._get_active_checkpoint_unlocked()
+                        self._conn.execute("COMMIT")
+                        assert ckpt is not None
+                        return ckpt, True
+                    # A rolled-back id with an identical payload is an eligible field resubmission:
+                    # drop the obsolete receipt/vetoes and re-adjudicate against current state.
 
                 current = self._get_active_checkpoint_unlocked()
                 if current is None:
                     raise LookupError("Active thermal checkpoint missing")
                 if current.state_version != expected_version:
-                    raise OptimisticLockError(f"Optimistic lock mismatch: expected {expected_version}, current {current.state_version}")
+                    raise OptimisticLockError(
+                        f"Optimistic lock mismatch: expected {expected_version}, current {current.state_version}"
+                    )
 
                 now = _utc_now()
                 if commit_status == "held":
-                    self._conn.execute(
-                        "INSERT INTO trailer_commit_log VALUES (?, ?, ?, ?, 'held', ?, ?, ?, ?, '', ?, ?)",
-                        (batch_id, int(curve_version), current.state_version, payload_digest, int(active_cylinders), int(blank_cylinders), len(vetoed_banks), float(reconcile_diff), json.dumps(response_payload, sort_keys=True), now),
-                    )
+                    if existing is not None:
+                        self._conn.execute(
+                            "UPDATE trailer_commit_log SET curve_version = ?, state_version = ?, "
+                            "status = 'held', active_cylinders = ?, blank_cylinders = ?, vetoed_count = ?, "
+                            "reconcile_diff = ?, retracted_bank = '', response_json = ?, resubmitted_at = ? "
+                            "WHERE batch_id = ?",
+                            (int(curve_version), current.state_version, int(active_cylinders), int(blank_cylinders),
+                             len(vetoed_banks), float(reconcile_diff),
+                             json.dumps(response_payload, sort_keys=True), now, batch_id),
+                        )
+                        self._conn.execute(
+                            "UPDATE vetoed_banks SET is_active = 0 WHERE batch_id = ?", (batch_id,)
+                        )
+                    else:
+                        self._conn.execute(
+                            "INSERT INTO trailer_commit_log (batch_id, curve_version, state_version, "
+                            "payload_digest, status, active_cylinders, blank_cylinders, vetoed_count, "
+                            "reconcile_diff, retracted_bank, response_json, created_at, resubmitted_at) "
+                            "VALUES (?, ?, ?, ?, 'held', ?, ?, ?, ?, '', ?, ?, '')",
+                            (batch_id, int(curve_version), current.state_version, payload_digest,
+                             int(active_cylinders), int(blank_cylinders), len(vetoed_banks),
+                             float(reconcile_diff), json.dumps(response_payload, sort_keys=True), now),
+                        )
                     self._conn.execute("COMMIT")
                     return current, False
 
                 next_ver = current.state_version + 1
                 self._conn.execute(
-                    "INSERT INTO thermal_checkpoints (curve_version, state_version, step, weights_json, bias, last_loss, batch_id, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                    (int(curve_version), next_ver, int(new_step), json.dumps([float(v) for v in new_weights]), float(new_bias), float(loss), batch_id, now),
+                    "INSERT INTO thermal_checkpoints (curve_version, state_version, step, weights_json, bias, "
+                    "last_loss, batch_id, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                    (int(curve_version), next_ver, int(new_step), json.dumps([float(v) for v in new_weights]),
+                     float(new_bias), float(loss), batch_id, now),
                 )
                 for item in vetoed_banks:
                     self._conn.execute(
-                        "INSERT INTO vetoed_banks (curve_version, state_version, batch_id, trailer_id, bottle_bank, reason, peak_temp_k, residual_z, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                        (int(curve_version), next_ver, batch_id, str(item["trailer_id"]), str(item["bottle_bank"]), str(item["reason"]), float(item["peak_temp_k"]), float(item["residual_z"]), now),
+                        "INSERT INTO vetoed_banks (curve_version, state_version, batch_id, trailer_id, "
+                        "bottle_bank, reason, peak_temp_k, residual_z, is_active, is_retracted, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)",
+                        (int(curve_version), next_ver, batch_id, str(item["trailer_id"]), str(item["bottle_bank"]),
+                         str(item["reason"]), float(item["peak_temp_k"]), float(item["residual_z"]), now),
                     )
                 resp_ver = dict(response_payload)
                 resp_ver["state_version"] = next_ver
-                self._conn.execute(
-                    "INSERT INTO trailer_commit_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
-                    (batch_id, int(curve_version), next_ver, payload_digest, commit_status, int(active_cylinders), int(blank_cylinders), len(vetoed_banks), float(reconcile_diff), json.dumps(resp_ver, sort_keys=True), now),
-                )
+                resp_ver["commit_epoch"] = current_epoch
+                if existing is not None:
+                    self._conn.execute(
+                        "UPDATE trailer_commit_log SET curve_version = ?, state_version = ?, payload_digest = ?, "
+                        "status = ?, active_cylinders = ?, blank_cylinders = ?, vetoed_count = ?, "
+                        "reconcile_diff = ?, retracted_bank = '', response_json = ?, resubmitted_at = ? "
+                        "WHERE batch_id = ?",
+                        (int(curve_version), next_ver, payload_digest, commit_status, int(active_cylinders),
+                         int(blank_cylinders), len(vetoed_banks), float(reconcile_diff),
+                         json.dumps(resp_ver, sort_keys=True), now, batch_id),
+                    )
+                    self._conn.execute(
+                        "UPDATE vetoed_banks SET is_active = 0 WHERE batch_id = ?", (batch_id,)
+                    )
+                else:
+                    self._conn.execute(
+                        "INSERT INTO trailer_commit_log (batch_id, curve_version, state_version, payload_digest, "
+                        "status, active_cylinders, blank_cylinders, vetoed_count, reconcile_diff, retracted_bank, "
+                        "response_json, created_at, resubmitted_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '')",
+                        (batch_id, int(curve_version), next_ver, payload_digest, commit_status,
+                         int(active_cylinders), int(blank_cylinders), len(vetoed_banks), float(reconcile_diff),
+                         json.dumps(resp_ver, sort_keys=True), now),
+                    )
                 updated = self._get_active_checkpoint_unlocked()
                 self._conn.execute("COMMIT")
                 assert updated is not None
@@ -253,8 +366,15 @@ class TrailerDbStore:
                 if current is None:
                     raise LookupError("Active checkpoint missing")
                 now = _utc_now()
-                self._conn.execute("UPDATE trailer_commit_log SET status = 'retracted', retracted_bank = ? WHERE batch_id = ?", (bottle_bank, batch_id))
-                self._conn.execute("UPDATE vetoed_banks SET is_active = 0 WHERE batch_id = ? AND bottle_bank = ?", (batch_id, bottle_bank))
+                self._conn.execute(
+                    "UPDATE trailer_commit_log SET status = 'retracted', retracted_bank = ? WHERE batch_id = ?",
+                    (bottle_bank, batch_id),
+                )
+                self._conn.execute(
+                    "UPDATE vetoed_banks SET is_active = 0, is_retracted = 1 "
+                    "WHERE batch_id = ? AND bottle_bank = ?",
+                    (batch_id, bottle_bank),
+                )
                 next_ver = current.state_version + 1
                 self._conn.execute(
                     "INSERT INTO thermal_checkpoints (curve_version, state_version, step, weights_json, bias, last_loss, batch_id, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
@@ -291,21 +411,46 @@ class TrailerDbStore:
                         raise LookupError(f"No checkpoint found for curve version {target_curve_version}")
                     anchor_state, anchor_curve = int(target_row["state_version"]), int(target_curve_version)
 
-                deact_ckpts = self._conn.execute("UPDATE thermal_checkpoints SET is_active = 0 WHERE state_version > ? AND is_active = 1", (anchor_state,)).rowcount
-                self._conn.execute("UPDATE thermal_checkpoints SET is_active = 1 WHERE state_version <= ?", (anchor_state,))
-                deact_commits = self._conn.execute("UPDATE trailer_commit_log SET status = 'rolled_back' WHERE state_version > ? AND status != 'rolled_back'", (anchor_state,)).rowcount
+                deact_ckpts = self._conn.execute(
+                    "UPDATE thermal_checkpoints SET is_active = 0 "
+                    "WHERE is_active = 1 AND (state_version > ? OR curve_version <> ?)",
+                    (anchor_state, anchor_curve),
+                ).rowcount
+                self._conn.execute(
+                    "UPDATE thermal_checkpoints SET is_active = 1 "
+                    "WHERE state_version <= ? AND curve_version = ?",
+                    (anchor_state, anchor_curve),
+                )
+                # Every commit outside the restored curve timeline is invalidated, including a
+                # commit sharing the anchor state_version but belonging to a newer curve.
+                deact_commits = self._conn.execute(
+                    "UPDATE trailer_commit_log SET status = 'rolled_back' "
+                    "WHERE status != 'rolled_back' AND (state_version > ? OR curve_version <> ?)",
+                    (anchor_state, anchor_curve),
+                ).rowcount
                 cleared_vetoes = self._conn.execute("UPDATE vetoed_banks SET is_active = 0 WHERE state_version > ? AND is_active = 1", (anchor_state,)).rowcount
-                self._conn.execute("UPDATE vetoed_banks SET is_active = 1 WHERE state_version <= ? AND curve_version <= ?", (anchor_state, anchor_curve))
+                # Reactivate vetoes that belong to the restored timeline, but never resurrect
+                # bank retractions: their is_retracted tombstone survives every rollback.
+                self._conn.execute(
+                    "UPDATE vetoed_banks SET is_active = 1 "
+                    "WHERE state_version <= ? AND curve_version <= ? AND is_retracted = 0",
+                    (anchor_state, anchor_curve),
+                )
                 self._conn.execute("UPDATE fill_curve_versions SET is_active = 0")
                 self._conn.execute("UPDATE fill_curve_versions SET is_active = 1 WHERE curve_version = ?", (anchor_curve,))
+                self._conn.execute(
+                    "UPDATE store_meta SET meta_value = meta_value + 1 WHERE meta_key = ?",
+                    (_COMMIT_EPOCH_KEY,),
+                )
                 restored = self._get_active_checkpoint_unlocked()
+                new_epoch = self.get_commit_epoch()
                 self._conn.execute("COMMIT")
                 assert restored is not None
                 return RollbackResult(
                     target_curve_version=anchor_curve, restored_state_version=restored.state_version,
                     restored_step=restored.step, restored_weights=restored.weights, restored_bias=restored.bias,
                     deactivated_checkpoints=int(deact_ckpts), deactivated_commits=int(deact_commits),
-                    cleared_vetoed_banks=int(cleared_vetoes),
+                    cleared_vetoed_banks=int(cleared_vetoes), commit_epoch=int(new_epoch),
                 )
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -333,6 +478,7 @@ class TrailerDbStore:
             str(row["batch_id"]), int(row["curve_version"]), int(row["state_version"]), str(row["payload_digest"]),
             str(row["status"]), int(row["active_cylinders"]), int(row["blank_cylinders"]), int(row["vetoed_count"]),
             float(row["reconcile_diff"]), str(row["retracted_bank"]), str(row["response_json"]), str(row["created_at"]),
+            str(row["resubmitted_at"]) if "resubmitted_at" in row.keys() else "",
         )
 
     @staticmethod
@@ -341,4 +487,5 @@ class TrailerDbStore:
             int(row["veto_id"]), int(row["curve_version"]), int(row["state_version"]), str(row["batch_id"]),
             str(row["trailer_id"]), str(row["bottle_bank"]), str(row["reason"]), float(row["peak_temp_k"]),
             float(row["residual_z"]), bool(row["is_active"]), str(row["created_at"]),
+            bool(row["is_retracted"]) if "is_retracted" in row.keys() else False,
         )
